@@ -219,6 +219,44 @@ def compare_archives(baseline_path: str | Path, suspect_path: str | Path) -> lis
     return differences
 
 
+def evaluate_deployment_policy(
+    result: VerificationResult,
+    report: dict,
+    min_nist_level: int = 3,
+    block_executables: bool = True,
+    block_traversal: bool = True,
+) -> tuple[bool, list[str]]:
+    """Evaluate signature, algorithm strength, and archive security policy."""
+    violations: list[str] = []
+    if result.status != "AUTHENTIC":
+        violations.append(f"Package signature status is {result.status}, not AUTHENTIC.")
+
+    nist_levels = {
+        "ML-DSA-44": 2,
+        "ML-DSA-65": 3,
+        "ML-DSA-87": 5,
+    }
+    actual_level = nist_levels.get(result.algorithm or "")
+    if actual_level is None:
+        violations.append(f"Unsupported or missing signature algorithm: {result.algorithm or 'N/A'}.")
+    elif actual_level < min_nist_level:
+        violations.append(
+            f"{result.algorithm} provides NIST Level {actual_level}; "
+            f"Level {min_nist_level} or higher is required."
+        )
+
+    alerts = report.get("alerts", [])
+    for alert in alerts:
+        message = str(alert)
+        lowered = message.lower()
+        if block_executables and "suspicious executable/script" in lowered:
+            violations.append(f"Executable/script payload blocked: {message}")
+        if block_traversal and ("zip-slip" in lowered or "path traversal" in lowered):
+            violations.append(f"Path traversal blocked: {message}")
+
+    return not violations, violations
+
+
 def generate_audit_certificate_html(result: VerificationResult, report: dict) -> str:
     """Generate a clean, self-contained HTML verification and forensics certificate."""
     status = html.escape(str(result.status))

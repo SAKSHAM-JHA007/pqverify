@@ -14,6 +14,7 @@ import streamlit as st
 
 from core.archive_inspector import (
     compare_archives,
+    evaluate_deployment_policy,
     generate_audit_certificate_html,
     inspect_archive,
 )
@@ -26,6 +27,7 @@ from core.package_signer import (
     verify_package,
 )
 from core.revocation import list_revoked, restore_key, revoke_key
+from core.transparency_log import append_log_entry, verify_ledger_integrity
 
 BASE_DIR = (
     Path(sys.executable).resolve().parent
@@ -36,6 +38,8 @@ WORKSPACE_DIR = BASE_DIR / "workspace"
 REVOCATION_FILE = BASE_DIR / "keys" / "revoked_keys.json"
 DEMO_ZIP = WORKSPACE_DIR / "sample_app_v1.0.zip"
 DEMO_SIG = WORKSPACE_DIR / "sample_app_v1.0.zip.pqsig.json"
+TROJAN_ZIP = WORKSPACE_DIR / "sample_app_v1.1_trojan.zip"
+TRANSPARENCY_LOG = WORKSPACE_DIR / "transparency_log.jsonl"
 DEMO_PRIV = WORKSPACE_DIR / "publisher_private.key.json"
 DEMO_PUB = WORKSPACE_DIR / "publisher_public.key.json"
 
@@ -360,40 +364,100 @@ def main() -> None:
     # Tab 6: Archive Forensics & Audit
     with tab_forensics:
         st.subheader("Package Deep Inspection & Audit Certificate")
-        f_col1, f_col2 = st.columns([2, 1])
-        use_demo = f_col1.checkbox("Inspect existing demo package", value=True)
-        uploaded_audit_pkg = f_col1.file_uploader(
-            "Or upload a package",
-            type=["zip", "gz", "tar", "tgz"],
-            key="forensics_pkg",
+
+        if st.button("Generate Trojanized Sample Archive", key="generate_trojan_archive"):
+            WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
+            with zipfile.ZipFile(TROJAN_ZIP, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr(
+                    "app.py",
+                    'def main():\n    print("Modified sample application v1.1")\n',
+                )
+                archive.writestr(
+                    "payload.sh",
+                    "# Harmless forensic demonstration payload\n"
+                    "echo 'PQVerify test payload; no system changes are made.'\n",
+                )
+                archive.writestr("../evil.txt", "Traversal test marker only.\n")
+            st.session_state["forensics_source"] = "Trojanized sample archive"
+            st.success(f"Created `{TROJAN_ZIP}` for safe policy-gate demonstration.")
+
+        source_options = ["Demo package", "Upload a package"]
+        if TROJAN_ZIP.is_file():
+            source_options.insert(1, "Trojanized sample archive")
+        source = st.selectbox(
+            "Package to inspect",
+            source_options,
+            key="forensics_source",
         )
-        audit_sig = f_col1.file_uploader(
-            "Optional signature manifest",
+        uploaded_audit_pkg = None
+        if source == "Upload a package":
+            uploaded_audit_pkg = st.file_uploader(
+                "Package file",
+                type=["zip", "gz", "tar", "tgz"],
+                key="forensics_pkg",
+            )
+
+        policy_col1, policy_col2 = st.columns(2)
+        require_level_3 = policy_col1.checkbox(
+            "Require NIST Level 3+ (ML-DSA-65/87)",
+            value=True,
+            key="policy_level_3",
+        )
+        block_executables = policy_col2.checkbox(
+            "Block Executable/Script Payloads",
+            value=True,
+            key="policy_block_executables",
+        )
+        block_traversal = st.checkbox(
+            "Block Zip-Slip Path Traversal",
+            value=True,
+            key="policy_block_traversal",
+        )
+        min_nist_level = 3 if require_level_3 else 2
+
+        audit_sig = st.file_uploader(
+            "Optional signature manifest (required for uploaded/trojanized packages)",
             type=["json"],
             key="forensics_sig",
         )
-        audit_pub = f_col1.file_uploader(
-            "Optional public key",
+        audit_pub = st.file_uploader(
+            "Optional public key (defaults to workspace key)",
             type=["json"],
             key="forensics_pub",
         )
 
-        audit_path = None
-        audit_label = ""
-        if use_demo:
-            audit_path = DEMO_ZIP
-            audit_label = DEMO_ZIP.name
-        elif uploaded_audit_pkg is not None:
+        if source != "Upload a package" or uploaded_audit_pkg is not None:
             with tempfile.TemporaryDirectory() as audit_tmp:
-                audit_tmp_path = Path(audit_tmp)
-                audit_path = audit_tmp_path / uploaded_audit_pkg.name
-                audit_path.write_bytes(uploaded_audit_pkg.getvalue())
+                tmp = Path(audit_tmp)
+                if source == "Demo package":
+                    audit_path = DEMO_ZIP
+                    audit_label = DEMO_ZIP.name
+                    sig_path = DEMO_SIG
+                    pub_path = DEMO_PUB
+                elif source == "Trojanized sample archive":
+                    audit_path = TROJAN_ZIP
+                    audit_label = TROJAN_ZIP.name
+                    sig_path = None
+                    pub_path = DEMO_PUB
+                else:
+                    audit_label = uploaded_audit_pkg.name
+                    audit_path = tmp / audit_label
+                    audit_path.write_bytes(uploaded_audit_pkg.getvalue())
+                    sig_path = None
+                    pub_path = DEMO_PUB
+
+                if audit_sig is not None:
+                    sig_path = tmp / audit_sig.name
+                    sig_path.write_bytes(audit_sig.getvalue())
+                if audit_pub is not None:
+                    pub_path = tmp / audit_pub.name
+                    pub_path.write_bytes(audit_pub.getvalue())
+
                 report = inspect_archive(audit_path)
-                audit_label = uploaded_audit_pkg.name
                 st.caption(f"Package: `{audit_label}`")
                 a1, a2, a3 = st.columns(3)
-                a1.metric("Package SHA-256", report["package_sha256"][:12] + "...")
-                a2.metric("Internal Merkle Root", report["merkle_root"][:12] + "...")
+                a1.metric("Package SHA-256", (report["package_sha256"] or "-")[:12])
+                a2.metric("Internal Merkle Root", report["merkle_root"][:12])
                 a3.metric("Internal Files", len(report["files"]))
 
                 if report["corrupted"]:
@@ -407,18 +471,6 @@ def main() -> None:
 
                 st.subheader("Internal File Manifest")
                 st.dataframe(pd.DataFrame(report["files"]), hide_index=True)
-
-                verification_result = None
-                sig_path = None
-                pub_path = DEMO_PUB
-                if audit_sig is not None:
-                    sig_path = audit_tmp_path / audit_sig.name
-                    sig_path.write_bytes(audit_sig.getvalue())
-                elif use_demo is False and DEMO_SIG.exists() and DEMO_ZIP.name == audit_label:
-                    sig_path = DEMO_SIG
-                if audit_pub is not None:
-                    pub_path = audit_tmp_path / audit_pub.name
-                    pub_path.write_bytes(audit_pub.getvalue())
 
                 if sig_path is not None and pub_path.is_file():
                     verification_result = verify_package(
@@ -437,6 +489,47 @@ def main() -> None:
                     )
                     st.info("Upload a signature manifest to run cryptographic verification.")
 
+                policy_passed, policy_violations = evaluate_deployment_policy(
+                    verification_result,
+                    report,
+                    min_nist_level=min_nist_level,
+                    block_executables=block_executables,
+                    block_traversal=block_traversal,
+                )
+                if policy_passed:
+                    st.success("✅ DEPLOYMENT APPROVED")
+                else:
+                    st.error("⛔ POLICY BLOCKED")
+                    for violation in policy_violations:
+                        st.write(f"- {violation}")
+
+                audit_status = "DEPLOYMENT_APPROVED" if policy_passed else "POLICY_BLOCKED"
+                audit_fingerprint = json.dumps(
+                    {
+                        "package_sha256": report["package_sha256"],
+                        "status": verification_result.status,
+                        "algorithm": verification_result.algorithm,
+                        "policy_status": audit_status,
+                        "violations": policy_violations,
+                    },
+                    sort_keys=True,
+                )
+                logged_audits = st.session_state.setdefault("forensic_audit_fingerprints", set())
+                if audit_fingerprint not in logged_audits:
+                    try:
+                        append_log_entry(
+                            TRANSPARENCY_LOG,
+                            "FORENSIC_AUDIT",
+                            audit_label,
+                            report["package_sha256"] or "",
+                            verification_result.key_id or "",
+                            verification_result.algorithm or "",
+                            audit_status,
+                        )
+                        logged_audits.add(audit_fingerprint)
+                    except (OSError, ValueError) as exc:
+                        st.error(f"Could not append audit event to transparency ledger: {exc}")
+
                 certificate = generate_audit_certificate_html(
                     verification_result, report
                 )
@@ -445,43 +538,8 @@ def main() -> None:
                     data=certificate,
                     file_name=f"{Path(audit_label).name}.audit-certificate.html",
                     mime="text/html",
-                    key="download_audit_upload",
+                    key="download_audit_certificate",
                 )
-
-        if use_demo and audit_path is not None:
-            report = inspect_archive(audit_path)
-            st.caption(f"Package: `{audit_label}`")
-            a1, a2, a3 = st.columns(3)
-            a1.metric("Package SHA-256", report["package_sha256"][:12] + "...")
-            a2.metric("Internal Merkle Root", report["merkle_root"][:12] + "...")
-            a3.metric("Internal Files", len(report["files"]))
-
-            if report["corrupted"]:
-                st.error("The archive appears corrupted or truncated.")
-            if report["alerts"]:
-                st.subheader("Security Alerts")
-                for alert in report["alerts"]:
-                    st.warning(alert)
-            else:
-                st.success("No supply-chain path or executable alerts detected.")
-
-            st.subheader("Internal File Manifest")
-            st.dataframe(pd.DataFrame(report["files"]), hide_index=True)
-
-            verification_result = verify_package(
-                DEMO_ZIP, DEMO_SIG, DEMO_PUB, REVOCATION_FILE
-            )
-            _render_result(verification_result)
-            certificate = generate_audit_certificate_html(
-                verification_result, report
-            )
-            st.download_button(
-                "Download HTML Audit Certificate",
-                data=certificate,
-                file_name=f"{DEMO_ZIP.name}.audit-certificate.html",
-                mime="text/html",
-                key="download_audit_demo",
-            )
 
         st.divider()
         st.subheader("File-Level Tamper Pinpointer")
@@ -512,15 +570,15 @@ def main() -> None:
                                 data = b'def main():\n    print("TAMPERED INSIDE ARCHIVE")\n'
                                 modified = True
                             dst.writestr(info, data)
-                        dst.writestr("injected_backdoor.sh", "echo supply-chain-test\n")
+                        dst.writestr("injected_backdoor.sh", "echo harmless forensic test\n")
                 differences = compare_archives(baseline_path, suspect_path)
                 st.dataframe(pd.DataFrame(differences), hide_index=True)
 
         if baseline_upload is not None and suspect_upload is not None:
             with tempfile.TemporaryDirectory() as tmpdir:
                 tmp = Path(tmpdir)
-                baseline_path = tmp / baseline_upload.name
-                suspect_path = tmp / suspect_upload.name
+                baseline_path = tmp / f"baseline_{Path(baseline_upload.name).name}"
+                suspect_path = tmp / f"suspect_{Path(suspect_upload.name).name}"
                 baseline_path.write_bytes(baseline_upload.getvalue())
                 suspect_path.write_bytes(suspect_upload.getvalue())
                 differences = compare_archives(baseline_path, suspect_path)
@@ -528,6 +586,28 @@ def main() -> None:
                     st.dataframe(pd.DataFrame(differences), hide_index=True)
                 else:
                     st.success("No internal file differences detected.")
+
+        st.divider()
+        st.subheader("Transparency Ledger")
+        ledger_valid, ledger_entries, ledger_error = verify_ledger_integrity(TRANSPARENCY_LOG)
+        if st.button("Verify Ledger Hash Chain"):
+            if ledger_valid:
+                st.success(f"Ledger hash chain valid ({ledger_entries} entries).")
+            else:
+                st.error(f"Ledger hash chain invalid: {ledger_error}")
+
+        if TRANSPARENCY_LOG.is_file():
+            try:
+                ledger_rows = [
+                    json.loads(line)
+                    for line in TRANSPARENCY_LOG.read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+                st.dataframe(pd.DataFrame(ledger_rows), hide_index=True)
+            except (OSError, json.JSONDecodeError) as exc:
+                st.error(f"Could not display transparency ledger: {exc}")
+        else:
+            st.info("No forensic audit events have been logged yet.")
 
 
 if __name__ == "__main__":
