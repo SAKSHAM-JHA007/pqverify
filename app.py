@@ -5,12 +5,18 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
+import zipfile
 from pathlib import Path
 
 import pandas as pd
 import plotly.express as px
 import streamlit as st
 
+from core.archive_inspector import (
+    compare_archives,
+    generate_audit_certificate_html,
+    inspect_archive,
+)
 from core.benchmarks import run_benchmarks
 from core.crypto_engine import ALGORITHMS, b64_decode, b64_encode, generate_keypair
 from core.package_signer import (
@@ -89,13 +95,14 @@ def main() -> None:
         "Sign and verify software release artifacts using quantum-resistant **ML-DSA (FIPS 204)** signatures."
     )
 
-    tab_pub, tab_ver, tab_batch, tab_bench, tab_rev = st.tabs(
+    tab_pub, tab_ver, tab_batch, tab_bench, tab_rev, tab_forensics = st.tabs(
         [
             "1. Publisher (KeyGen & Sign)",
             "2. Verifier & Tamper Lab",
             "3. Batch Verification",
             "4. PQC vs. Classical Benchmarks",
             "5. Key Revocation",
+            "🔍 Archive Forensics & Audit",
         ]
     )
 
@@ -349,6 +356,178 @@ def main() -> None:
             st.dataframe(pd.DataFrame(current_revoked), hide_index=True)
         else:
             st.info("No keys are currently revoked.")
+
+    # Tab 6: Archive Forensics & Audit
+    with tab_forensics:
+        st.subheader("Package Deep Inspection & Audit Certificate")
+        f_col1, f_col2 = st.columns([2, 1])
+        use_demo = f_col1.checkbox("Inspect existing demo package", value=True)
+        uploaded_audit_pkg = f_col1.file_uploader(
+            "Or upload a package",
+            type=["zip", "gz", "tar", "tgz"],
+            key="forensics_pkg",
+        )
+        audit_sig = f_col1.file_uploader(
+            "Optional signature manifest",
+            type=["json"],
+            key="forensics_sig",
+        )
+        audit_pub = f_col1.file_uploader(
+            "Optional public key",
+            type=["json"],
+            key="forensics_pub",
+        )
+
+        audit_path = None
+        audit_label = ""
+        if use_demo:
+            audit_path = DEMO_ZIP
+            audit_label = DEMO_ZIP.name
+        elif uploaded_audit_pkg is not None:
+            with tempfile.TemporaryDirectory() as audit_tmp:
+                audit_tmp_path = Path(audit_tmp)
+                audit_path = audit_tmp_path / uploaded_audit_pkg.name
+                audit_path.write_bytes(uploaded_audit_pkg.getvalue())
+                report = inspect_archive(audit_path)
+                audit_label = uploaded_audit_pkg.name
+                st.caption(f"Package: `{audit_label}`")
+                a1, a2, a3 = st.columns(3)
+                a1.metric("Package SHA-256", report["package_sha256"][:12] + "...")
+                a2.metric("Internal Merkle Root", report["merkle_root"][:12] + "...")
+                a3.metric("Internal Files", len(report["files"]))
+
+                if report["corrupted"]:
+                    st.error("The archive appears corrupted or truncated.")
+                if report["alerts"]:
+                    st.subheader("Security Alerts")
+                    for alert in report["alerts"]:
+                        st.warning(alert)
+                else:
+                    st.success("No supply-chain path or executable alerts detected.")
+
+                st.subheader("Internal File Manifest")
+                st.dataframe(pd.DataFrame(report["files"]), hide_index=True)
+
+                verification_result = None
+                sig_path = None
+                pub_path = DEMO_PUB
+                if audit_sig is not None:
+                    sig_path = audit_tmp_path / audit_sig.name
+                    sig_path.write_bytes(audit_sig.getvalue())
+                elif use_demo is False and DEMO_SIG.exists() and DEMO_ZIP.name == audit_label:
+                    sig_path = DEMO_SIG
+                if audit_pub is not None:
+                    pub_path = audit_tmp_path / audit_pub.name
+                    pub_path.write_bytes(audit_pub.getvalue())
+
+                if sig_path is not None and pub_path.is_file():
+                    verification_result = verify_package(
+                        audit_path, sig_path, pub_path, REVOCATION_FILE
+                    )
+                    _render_result(verification_result)
+                else:
+                    verification_result = VerificationResult(
+                        status="INVALID_SIGNATURE",
+                        title="Verification Not Run",
+                        details="Signature manifest or public key unavailable.",
+                        expected_hash=None,
+                        actual_hash=report["package_sha256"],
+                        algorithm=None,
+                        key_id=None,
+                    )
+                    st.info("Upload a signature manifest to run cryptographic verification.")
+
+                certificate = generate_audit_certificate_html(
+                    verification_result, report
+                )
+                st.download_button(
+                    "Download HTML Audit Certificate",
+                    data=certificate,
+                    file_name=f"{Path(audit_label).name}.audit-certificate.html",
+                    mime="text/html",
+                    key="download_audit_upload",
+                )
+
+        if use_demo and audit_path is not None:
+            report = inspect_archive(audit_path)
+            st.caption(f"Package: `{audit_label}`")
+            a1, a2, a3 = st.columns(3)
+            a1.metric("Package SHA-256", report["package_sha256"][:12] + "...")
+            a2.metric("Internal Merkle Root", report["merkle_root"][:12] + "...")
+            a3.metric("Internal Files", len(report["files"]))
+
+            if report["corrupted"]:
+                st.error("The archive appears corrupted or truncated.")
+            if report["alerts"]:
+                st.subheader("Security Alerts")
+                for alert in report["alerts"]:
+                    st.warning(alert)
+            else:
+                st.success("No supply-chain path or executable alerts detected.")
+
+            st.subheader("Internal File Manifest")
+            st.dataframe(pd.DataFrame(report["files"]), hide_index=True)
+
+            verification_result = verify_package(
+                DEMO_ZIP, DEMO_SIG, DEMO_PUB, REVOCATION_FILE
+            )
+            _render_result(verification_result)
+            certificate = generate_audit_certificate_html(
+                verification_result, report
+            )
+            st.download_button(
+                "Download HTML Audit Certificate",
+                data=certificate,
+                file_name=f"{DEMO_ZIP.name}.audit-certificate.html",
+                mime="text/html",
+                key="download_audit_demo",
+            )
+
+        st.divider()
+        st.subheader("File-Level Tamper Pinpointer")
+        b_col1, b_col2 = st.columns(2)
+        baseline_upload = b_col1.file_uploader(
+            "Baseline clean archive",
+            type=["zip", "gz", "tar", "tgz"],
+            key="baseline_forensics",
+        )
+        suspect_upload = b_col2.file_uploader(
+            "Suspect/tampered archive",
+            type=["zip", "gz", "tar", "tgz"],
+            key="suspect_forensics",
+        )
+
+        if b_col1.button("Simulate Inner-File Tamper"):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                baseline_path = tmp / "baseline.zip"
+                suspect_path = tmp / "suspect.zip"
+                baseline_path.write_bytes(DEMO_ZIP.read_bytes())
+                with zipfile.ZipFile(baseline_path, "r") as src:
+                    with zipfile.ZipFile(suspect_path, "w", compression=zipfile.ZIP_DEFLATED) as dst:
+                        modified = False
+                        for info in src.infolist():
+                            data = src.read(info)
+                            if info.filename == "app.py" and not modified:
+                                data = b'def main():\n    print("TAMPERED INSIDE ARCHIVE")\n'
+                                modified = True
+                            dst.writestr(info, data)
+                        dst.writestr("injected_backdoor.sh", "echo supply-chain-test\n")
+                differences = compare_archives(baseline_path, suspect_path)
+                st.dataframe(pd.DataFrame(differences), hide_index=True)
+
+        if baseline_upload is not None and suspect_upload is not None:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                baseline_path = tmp / baseline_upload.name
+                suspect_path = tmp / suspect_upload.name
+                baseline_path.write_bytes(baseline_upload.getvalue())
+                suspect_path.write_bytes(suspect_upload.getvalue())
+                differences = compare_archives(baseline_path, suspect_path)
+                if differences:
+                    st.dataframe(pd.DataFrame(differences), hide_index=True)
+                else:
+                    st.success("No internal file differences detected.")
 
 
 if __name__ == "__main__":
