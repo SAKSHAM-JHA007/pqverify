@@ -2,6 +2,8 @@
 
 PQVerify enables software publishers to sign release packages (`.zip`, `.tar.gz`, `.exe`, `.whl`, or any binary) with **NIST FIPS 204 ML-DSA** (formerly CRYSTALS-Dilithium) signatures and lets recipients deterministically verify file integrity and post-quantum authenticity before installation.
 
+See [REPORT.md](REPORT.md) for the full descriptive technical report covering architecture, threat model, schemas, 5-step verification pipeline, and benchmark results.
+
 ## Why Post-Quantum Cryptography?
 
 Classical signature schemes such as **RSA-2048** and **Ed25519** rely on integer factorization and elliptic-curve discrete logarithms, which a sufficiently large fault-tolerant quantum computer running Shor's algorithm can break. **ML-DSA** is lattice-based (Module Learning With Errors / Short Integer Solution) and standardized by NIST in **FIPS 204** to protect software supply chains against quantum-era forgery.
